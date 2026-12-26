@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "steps": [
+    {"id": "seed", "op": "write", "text": "batch-01\n"},
+    {"id": "stats", "op": "summary", "inputs": ["arrival.txt"], "retries": 2, "retry_ms": 100},
+    {"id": "manifest", "op": "digest", "inputs": ["@stats", "@seed"]}
+  ]
+}

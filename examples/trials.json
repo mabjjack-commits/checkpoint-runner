@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "id": "check",
+      "op": "verify",
+      "inputs": ["trials.csv"],
+      "sha256": "e5d4ed6323927c1c3c92445034c873d37da26f3f0eb4f8f7d1dc4451a6e05dde"
+    },
+    {
+      "id": "latency",
+      "op": "column",
+      "inputs": ["@check"],
+      "column": "latency_ms"
+    },
+    {"id": "stats", "op": "summary", "inputs": ["@latency"]},
+    {"id": "manifest", "op": "digest", "inputs": ["@stats", "@check"]}
+  ]
+}

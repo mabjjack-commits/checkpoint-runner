@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "steps": [
+    {"id": "seed", "op": "write", "text": "1\n2\n3\n"},
+    {"id": "stats", "op": "summary", "inputs": ["@seed"], "stable_ms": 5000},
+    {"id": "manifest", "op": "digest", "inputs": ["@stats"]}
+  ]
+}

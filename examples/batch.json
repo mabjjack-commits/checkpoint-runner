@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "steps": [
+    {"id": "seed", "op": "write", "text": "8\n13\n"},
+    {"id": "merge", "op": "concat", "inputs": ["@seed", "times.txt"]},
+    {"id": "stats", "op": "summary", "inputs": ["@merge"]},
+    {"id": "hits", "op": "filter", "inputs": ["events.txt"], "contains": "PASS"},
+    {"id": "manifest", "op": "digest", "inputs": ["@stats", "@hits"]}
+  ]
+}

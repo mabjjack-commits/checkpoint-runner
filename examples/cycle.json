@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "steps": [
+    {"id": "first", "op": "digest", "inputs": ["@second"]},
+    {"id": "second", "op": "write", "text": "x", "needs": ["first"]}
+  ]
+}
