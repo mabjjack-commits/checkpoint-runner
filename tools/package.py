@@ -6,7 +6,7 @@ from zipfile import ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "checkpoint-runner-1.1.0"
+NAME = "checkpoint-runner-1.2.0"
 FILES = (
     ".gitattributes", ".github/workflows/ci.yml", ".gitignore",
     "LICENSE", "README.md", "README.zh-CN.md", "VERIFICATION.md",
@@ -14,7 +14,7 @@ FILES = (
     "examples/failure.json", "examples/inputs/events.txt", "examples/inputs/times.txt",
     "examples/inputs/trials.csv", "examples/interruption.json", "examples/trials.json",
     "examples/python.json", "examples/scripts/scale.py",
-    "tests/test_cli.py", "tests/test_python.py", "tools/package.py",
+    "tests/test_cli.py", "tests/test_plan.py", "tests/test_python.py", "tools/package.py",
 )
 
 
