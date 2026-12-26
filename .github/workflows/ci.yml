@@ -1,0 +1,25 @@
+name: CLI tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise CLI with the runner's Python
+        run: |
+          python3 --version
+          python3 -I -B -m unittest discover -s tests -v
+          python3 -I checkpoint_runner.py dry-run examples/batch.json
+          python3 -I checkpoint_runner.py run examples/trials.json
+          python3 -I checkpoint_runner.py run examples/trials.json
+          python3 -I checkpoint_runner.py status examples/trials.json --json
