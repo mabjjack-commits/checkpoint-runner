@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · MIT · Python 3.9+ · macOS and Linux
 
-Finish a small batch after an interruption. This single-file CLI records each attempt, hashes the bytes it actually uses, and rechecks completed steps before skipping them. It runs a local JSON dependency graph one step at a time. The seven built-in operations cover checksums, CSV extraction, filtering, concatenation and integer summaries. No package installation, daemon, network, shell or external programs.
+Finish a small batch after an interruption. This single-file CLI records each attempt, hashes the bytes it actually uses, and rechecks completed steps before skipping them. It runs a local JSON dependency graph one step at a time. The seven built-in operations cover checksums, CSV extraction, filtering, concatenation and integer summaries. The built-ins use only the standard library and run offline. Version 1.1 also supports [explicitly approved Python scripts](#opt-in-to-a-trusted-local-python-script).
 
 ## Try it with synthetic data
 
@@ -74,6 +74,37 @@ Save a UTF-8 file named `job.json` with data in a sibling `inputs/` directory. T
 | `timeout_ms` | 30000 | 1–300000 | Per-attempt timer for stability checks, computation and output hashing |
 
 Timeouts use POSIX signals. Initial reads, locking, retry delays and durable disk commits are outside that timer. A blocked kernel call or long C operation can delay delivery. Keep inputs on a local disk and publish them atomically. Stability checks compare two observations and cannot guarantee a consistent snapshot across the whole job.
+
+## Opt in to a trusted local Python script
+
+**Disabled by default. This is not a sandbox.** A script runs as your account. It can use your files, network and installed programs. Read the entire plan, every script and every argument first. Never run an untrusted plan, including one that points at a familiar script. A hash verifies which bytes will run. It says nothing about whether they are safe.
+
+The [example plan](examples/python.json) passes three integer measurements to [scale.py](examples/scripts/scale.py), then summarizes its output. Inspect both files and compare the reviewed script with the digest below. Do not automatically derive approvals from a plan or from the current contents of a file.
+
+```sh
+python3 -I checkpoint_runner.py dry-run examples/python.json
+python3 -I checkpoint_runner.py run examples/python.json   # expected exit 2, no steps started
+python3 -I checkpoint_runner.py run examples/python.json \
+  --allow-python scale.py=8d89a78e42f73ffb84fdd082c22c6c95d56fd614c515ee0835a503754229c68f
+cat examples/.checkpoint-python/stats.out
+```
+
+The output has count 3 and sum 600. The same approved run again skips all three steps. A script step looks like this inside `steps`.
+
+```json
+{"id":"scaled","op":"python","script":"scale.py","args":["10"],"inputs":["@measure"]}
+```
+
+- Place each reviewed, standalone script in `scripts/` beside the plan. Use a single regular file matching `[a-z][a-z0-9_-]{0,63}\.py`, at most 256 KiB. No links, interpreter selection, command strings, shell expansion, automatic downloads or install hooks.
+- On every `run` and `resume` supply exactly one `--allow-python NAME.py=SHA256` per distinct program, including cached steps. Missing, extra, duplicate or wrong approvals stop before the first step. Approval applies to that file's bytes throughout this invocation. It does **not** approve the safety of arguments. Run `dry-run` to inspect names, hashes and arguments. Preview and status read scripts without executing them.
+- The same interpreter runs a private copy of the reviewed bytes with `-I -S -B -X utf8`. The argument list accepts up to 32 literal UTF-8 strings of 1,024 bytes each, with no NUL. Site packages and local module search are disabled. The supplied environment contains only `LC_ALL=C`. The runtime may add platform defaults. Arguments are visible in process listings, preview and history. Keep secrets out.
+- Each attempt has a fresh private working directory. Declared inputs (0–16) appear as `input-0`, `input-1` and so on in order. Standard input reads the first copy or immediate EOF. A script that expects a filename can receive `"input-0"` in `args`. Use stdout for one binary or text result. Stderr is discarded. A nonzero exit, timeout or stdout above 8 MiB fails the attempt and preserves any earlier output. An exit code alone does not identify a script exception. Debug reviewed code separately with synthetic inputs.
+- The fingerprint includes script SHA-256 and size, normalized configuration with literal arguments, input and upstream hashes, Python implementation and version, runner version and protocol revision. Changing the script invalidates the old approval. Changing arguments invalidates the cache. Undeclared host state, time and network responses are invisible to the cache. Use deterministic programs and declare all data dependencies. The historical record stores script metadata. Retain the source yourself.
+
+**Recovery and side effects.** The timeout includes staging, startup and script execution. Cleanup can take additional time. A short-lived monitor retains the directory lock and watches a pipe from the runner. On cancellation, timeout or runner death it attempts to stop the script's process group and reap its leader. Ordinary descendants are stopped even after success. Never detach children, start services or depend on background work. A detached process, killing the monitor itself or an uninterruptible OS operation can defeat cleanup. Crashes can leave temporary directories containing copies of inputs and code. There are no CPU, memory, network or arbitrary filesystem quotas.
+
+Execution is at least once. Failed scripts, timed-out attempts and interrupted attempts can already have changed the host. Keep `retries` at 0 unless repeating the operation is safe. Inspect any external effects before `resume`. An interrupted script requires **both** a fresh approval and `--confirm ID`. Neither flag rolls back side effects. Built-in-only 1.0 journals remain reusable. Keep a backup before adding Python steps because 1.0 cannot read the new step records.
+
 
 ## Know when to resume
 

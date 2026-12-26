@@ -14,12 +14,15 @@ from pathlib import Path
 import re
 import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
 
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+SCRIPT_LIMIT = 256 * 1024
+SCRIPT_NAME = r"[a-z][a-z0-9_-]{0,63}\.py"
 ENGINE = 2  # Bump when the meaning or bytes of an operation change.
 CONFIG_LIMIT = 64 * 1024
 DATA_LIMIT = 8 * 1024 * 1024
@@ -36,6 +39,7 @@ OPTIONS = {
 }
 OPERATIONS = {
     "write": ("text", 0, 0),
+    "python": ("script", 0, 16),
     "concat": (None, 1, 16),
     "digest": (None, 1, 16),
     "verify": ("sha256", 1, 1),
@@ -141,6 +145,9 @@ def normalize(raw):
         value = raw.get(field)
         require(isinstance(value, str), f"{name}: expected string {field}")
         value.encode("utf-8")
+        if op == "python":
+            require(matches(SCRIPT_NAME, value), f"{name}: invalid local script name")
+            allowed.add("args")
         if op == "column":
             require(1 <= len(value.encode()) <= 256, f"{name}: invalid column length")
         if op == "verify":
@@ -149,6 +156,11 @@ def normalize(raw):
             require(1 <= len(value.encode()) <= 256, f"{name}: invalid contains length")
     require(raw.keys() <= allowed, f"{name}: unknown step field")
     step = dict(raw)
+    if op == "python":
+        args = step.setdefault("args", [])
+        require(isinstance(args, list) and len(args) <= 32 and all(
+            isinstance(a, str) and "\x00" not in a and len(a.encode()) <= 1024 for a in args
+        ), f"{name}: expected at most 32 literal strings up to 1024 bytes each")
     sources = step.setdefault("inputs", [])
     require(isinstance(sources, list) and low <= len(sources) <= high,
             f"{name}: expected {low}..{high} inputs")
@@ -208,7 +220,7 @@ def metadata(data):
     return {"bytes": len(data), "sha256": sha(data)}
 
 
-def snapshot(root, work, step, ready):
+def snapshot(root, work, step, ready, programs):
     """Hash the same immutable byte strings that the operation will receive."""
     parts, info = [], []
     remaining = DATA_LIMIT
@@ -234,6 +246,8 @@ def snapshot(root, work, step, ready):
     upstream = {k: [ready[k]["fingerprint"], ready[k]["output"]["sha256"]]
                 for k in dependencies(step)}
     evidence = {"engine": ENGINE, "config": step, "inputs": info, "upstream": upstream}
+    if step["op"] == "python":
+        evidence["python"] = python_evidence(programs[step["script"]])
     return parts, evidence
 
 
@@ -304,7 +318,121 @@ def operate(step, parts, info):
         if info[0]["content"]["sha256"] != step["sha256"]:
             raise Failure("SHA-256 mismatch")
         return parts[0]
+    require(op == "digest", "unsupported operation")
     return encode(info) + b"\n"
+
+
+def script_snapshot(root, name):
+    directory(root / "scripts")
+    return read(root / "scripts" / name, SCRIPT_LIMIT)
+
+
+def load_scripts(steps, root, grants):
+    """Read explicitly named programs only. Never obtain permission from a plan."""
+    names = {s["script"] for s in steps.values() if s["op"] == "python"}
+    programs = {name: script_snapshot(root, name) for name in sorted(names)}
+    if grants is not None:
+        expected = {f"{name}={sha(data)}" for name, data in programs.items()}
+        require(len(grants) == len(expected) and set(grants) == expected,
+                "script approval mismatch. Review the plan and scripts before using "
+                "--allow-python NAME.py=SHA256 for each program (see dry-run)")
+    return programs
+
+
+def python_evidence(program):
+    return {"source": metadata(program), "runner": VERSION, "protocol": 1,
+            "runtime": sys.implementation.name + "-" + sys.version.split()[0]}
+
+
+# Constant monitor code. No text from the plan is interpolated here.
+# The monitor holds a copy of the directory lock until it reaps the child.
+# Its stdin is a liveness pipe: even a SIGKILL of the runner closes that pipe.
+MONITOR = r"""
+import os, select, shutil, signal, subprocess, sys, time
+
+signal.pthread_sigmask(signal.SIG_SETMASK, [])
+finished = False
+
+def exited(*unused):
+    global finished
+    finished = True
+
+signal.signal(signal.SIGCHLD, exited)
+stage = os.getcwd()
+end = time.monotonic() + int(sys.argv[1]) / 1000 + 2
+command = [sys.executable, "-I", "-S", "-B", "-X", "utf8", *sys.argv[2:]]
+if select.select([0], [], [], 0)[0]:
+    shutil.rmtree(stage, ignore_errors=True)
+    sys.exit(125)
+with open("input-0" if os.path.exists("input-0") else os.devnull, "rb") as first:
+    child = subprocess.Popen(command, stdin=first, start_new_session=True,
+                             env={"LC_ALL": "C"}, shell=False, close_fds=True)
+lost = False
+try:
+    while not finished:
+        if select.select([0], [], [], 0.05)[0] or time.monotonic() >= end:
+            lost = True
+            break
+finally:
+    # Do not poll/reap before signalling. Retain the group leader's PID until
+    # cleanup, including when it exited with descendants still using stdout.
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin can report EPERM for a group with only the exited leader.
+        if not finished:
+            raise
+    result = child.wait()
+    if lost:
+        shutil.rmtree(stage, ignore_errors=True)
+sys.exit(125 if lost else result if result >= 0 else 128 - result)
+"""
+
+
+@contextlib.contextmanager
+def defer_signals():
+    watched = {signal.SIGINT, signal.SIGTERM, signal.SIGALRM}
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def run_script(step, program, parts, work, lock_fd):
+    with tempfile.TemporaryDirectory(prefix=".stage-", dir=work) as tmp:
+        stage = Path(tmp)
+        (stage / step["script"]).write_bytes(program)
+        for i, part in enumerate(parts):
+            (stage / f"input-{i}").write_bytes(part)
+        command = [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", MONITOR,
+                   str(step["timeout_ms"]), step["script"], *step["args"]]
+        monitor = None
+        try:
+            # Do not lose the handle if a signal arrives while spawning.
+            with defer_signals():
+                monitor = subprocess.Popen(
+                    command, cwd=tmp, env={"LC_ALL": "C"}, shell=False,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    pass_fds=(lock_fd,), start_new_session=True)
+            data = monitor.stdout.read(DATA_LIMIT + 1)
+            if len(data) > DATA_LIMIT:
+                raise Failure("python stdout exceeds 8 MiB")
+            status = monitor.wait()
+            if status:
+                raise Failure(f"python worker exit {status}")
+            return data
+        finally:
+            if monitor is not None:
+                with defer_signals():
+                    monitor.stdin.close()
+                    monitor.stdout.close()
+                    try:
+                        monitor.wait(timeout=5)
+                    except subprocess.TimeoutExpired as exc:
+                        raise Problem("worker cleanup pending, inspect before recovery") from exc
 
 
 @contextlib.contextmanager
@@ -315,7 +443,7 @@ def locked(root):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise Busy("another runner holds this plan directory") from exc
-        yield
+        yield fd
     finally:
         os.close(fd)
 
@@ -369,10 +497,21 @@ def validate_record(row, number, last):
     require(isinstance(row["error"], str), "bad error")
     evidence = row["evidence"]
     require(isinstance(evidence, dict)
-            and evidence.keys() == {"engine", "config", "inputs", "upstream"}
-            and type(evidence["engine"]) is int
+            and type(evidence.get("engine")) is int
             and sha(encode(evidence)) == row["fingerprint"], "invalid fingerprint")
-    config = normalize(evidence["config"])
+    config = normalize(evidence.get("config"))
+    fields = {"engine", "config", "inputs", "upstream"}
+    if config["op"] == "python":
+        fields.add("python")
+        details = evidence.get("python")
+        require(isinstance(details, dict)
+                and details.keys() == {"source", "runner", "runtime", "protocol"}
+                and type(details["protocol"]) is int and details["protocol"] == 1
+                and isinstance(details["runner"], str) and isinstance(details["runtime"], str),
+                "invalid Python record")
+        check_meta(details["source"])
+        require(details["source"]["bytes"] <= SCRIPT_LIMIT, "invalid script size")
+    require(evidence.keys() == fields, "invalid evidence fields")
     require(config == evidence["config"] and config["id"] == row["step"],
             "inconsistent config")
     require(isinstance(evidence["inputs"], list) and
@@ -450,7 +589,7 @@ def artifact(work, name):
     return work / (name + ".out")
 
 
-def review(step, journal, ready):
+def review(step, journal, ready, programs):
     name = step["id"]
     old = journal.latest.get(name)
     path = artifact(journal.work, name)
@@ -475,7 +614,7 @@ def review(step, journal, ready):
         return "modified", None
     if any(dep not in ready for dep in dependencies(step)):
         return "blocked", None
-    parts, evidence = snapshot(journal.work.parent, journal.work, step, ready)
+    parts, evidence = snapshot(journal.work.parent, journal.work, step, ready, programs)
     if old and sha(encode(evidence)) == old["fingerprint"]:
         return "success", old
     if len(parts) < len(step["inputs"]):
@@ -483,11 +622,11 @@ def review(step, journal, ready):
     return ("stale" if old else "pending"), None
 
 
-def inspect(steps, journal):
+def inspect(steps, journal, programs):
     rows = []
     ready = {}
     for name, step in steps.items():
-        state, cached = review(step, journal, ready)
+        state, cached = review(step, journal, ready, programs)
         if cached:
             ready[name] = cached
         last = journal.latest.get(name)
@@ -495,6 +634,11 @@ def inspect(steps, journal):
                      "error": last["error"] if last else "",
                      "output": last["output"] if last else None,
                      "path": str(artifact(journal.work, name))})
+        if step["op"] == "python":
+            script = step["script"]
+            rows[-1]["script"] = script
+            rows[-1]["sha256"] = sha(programs[script])
+            rows[-1]["args"] = step["args"]
     return rows
 
 
@@ -513,10 +657,14 @@ def deadline(ms):
         signal.signal(signal.SIGALRM, previous)
 
 
-def execute(step, journal, ready):
+def execute(step, journal, ready, programs, lock_fd):
     name, work = step["id"], journal.work
     for attempt in range(1, step["retries"] + 2):
-        parts, evidence = snapshot(work.parent, work, step, ready)
+        parts, evidence = snapshot(work.parent, work, step, ready, programs)
+        if step["op"] == "python":
+            program = programs[step["script"]]
+            require(script_snapshot(work.parent, step["script"]) == program,
+                    f"{name}: script changed, review again before running")
         row = journal.start(step, attempt, evidence)
         print(f"START {name} #{row['number']} try={attempt}", flush=True)
         try:
@@ -525,10 +673,13 @@ def execute(step, journal, ready):
                     raise Failure("missing input")
                 if step["stable_ms"]:
                     time.sleep(step["stable_ms"] / 1000)
-                    _, current = snapshot(work.parent, work, step, ready)
+                    _, current = snapshot(work.parent, work, step, ready, programs)
                     if current != evidence:
                         raise Failure("input changed during stability check")
-                data = operate(step, parts, evidence["inputs"])
+                if step["op"] == "python":
+                    data = run_script(step, program, parts, work, lock_fd)
+                else:
+                    data = operate(step, parts, evidence["inputs"])
                 require(len(data) <= DATA_LIMIT, "output too large")
                 output = metadata(data)
             replace(artifact(work, name), data)
@@ -547,7 +698,7 @@ def execute(step, journal, ready):
             return row
 
 
-def run(steps, journal, rows, args):
+def run(steps, journal, rows, args, programs, lock_fd):
     confirms = set(args.confirm)
     require(confirms <= steps.keys(), "unknown step to confirm")
     for item in rows:
@@ -558,14 +709,14 @@ def run(steps, journal, rows, args):
             require(args.action == "resume", f"{name}: failed. Review history and use resume")
     ready = {}
     for name, step in steps.items():
-        state, cached = review(step, journal, ready)
+        state, cached = review(step, journal, ready, programs)
         if cached:
             print(f"SKIP  {name} verified", flush=True)
             ready[name] = cached
             continue
         if state in ("interrupted", "missing", "modified"):
             require(name in confirms, f"{name}: {state}. Inspect and resume with --confirm {name}")
-        result = execute(step, journal, ready)
+        result = execute(step, journal, ready, programs, lock_fd)
         if not result:
             return 1
         ready[name] = result
@@ -595,6 +746,9 @@ def display(rows, action, as_json):
                          "missing": "CONFIRM", "modified": "CONFIRM",
                          "interrupted": "CONFIRM"}.get(state, "RUN")
                 print(f"{label:8} {item['step']} {state}")
+                if "script" in item:
+                    print(f"         REVIEW scripts/{item['script']} sha256={item['sha256']} "
+                          f"args={json.dumps(item['args'])}")
             else:
                 print(f"{state:14} {item['step']} {item['error']}".rstrip())
 
@@ -613,9 +767,12 @@ def main():
         ("resume", "retry failures and continue explicitly confirmed repairs"),
     ]:
         cmd = commands.add_parser(action, help=help_text, allow_abbrev=False)
-        cmd.add_argument("plan", type=Path, help="trusted local plan.json")
+        cmd.add_argument("plan", type=Path, help="trusted local plan.json (review all scripts and arguments)")
         if action in ("status", "dry-run", "history"):
             cmd.add_argument("--json", action="store_true", help="print detailed JSON")
+        if action in ("run", "resume"):
+            cmd.add_argument("--allow-python", action="append", default=[], metavar="NAME.py=SHA256",
+                             help="approve a reviewed local script for this run only (repeatable)")
         if action == "resume":
             cmd.add_argument("--confirm", action="append", default=[], metavar="ID",
                              help="allow rerunning interrupted or damaged step ID (repeatable)")
@@ -624,7 +781,7 @@ def main():
     require(matches(r"[a-z0-9][a-z0-9_-]{0,63}\.json", path.name),
             "plan name must be a lowercase slug ending in .json")
     work = path.parent / (".checkpoint-" + path.stem)
-    with locked(path.parent):
+    with locked(path.parent) as lock_fd:
         if args.action == "history":
             display(Journal(work).rows, args.action, args.json)
             return 0
@@ -632,12 +789,13 @@ def main():
         if args.action == "validate":
             print("OK " + " -> ".join(steps))
             return 0
+        programs = load_scripts(steps, path.parent, getattr(args, "allow_python", None))
         journal = Journal(work)
-        rows = inspect(steps, journal)
+        rows = inspect(steps, journal, programs)
         if args.action in ("status", "dry-run"):
             display(rows, args.action, args.json)
             return 0
-        return run(steps, journal, rows, args)
+        return run(steps, journal, rows, args, programs, lock_fd)
 
 
 if __name__ == "__main__":
