@@ -173,7 +173,8 @@ print(json.dumps(sys.argv[1:]))
         row = self.history()[1]["evidence"]
         self.assertEqual(row["config"]["args"], args)
         self.assertEqual(row["python"]["source"]["sha256"], sha(self.script.read_bytes()))
-        self.assertEqual(row["python"]["runner"], "1.1.0")
+        self.assertEqual(row["python"]["runner"],
+                         subprocess.check_output(CLI + ["--version"], text=True).strip())
         self.assertIn(sys.implementation.name, row["python"]["runtime"])
         self.assertNotIn("DEMO_TOKEN", (self.work / "history.json").read_text())
 
