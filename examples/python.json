@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "steps": [
+    {"id": "measure", "op": "concat", "inputs": ["times.txt"]},
+    {"id": "scaled", "op": "python", "script": "scale.py", "args": ["10"], "inputs": ["@measure"]},
+    {"id": "stats", "op": "summary", "inputs": ["@scaled"]}
+  ]
+}
