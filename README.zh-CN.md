@@ -2,7 +2,7 @@
 
 [English](README.md) · MIT · Python 3.9+ · macOS 与 Linux
 
-在本地跑一批实验时，如果其中一步中断，可以保留已完成的结果，从出问题的步骤继续。这个单文件命令行工具按依赖关系串行执行 JSON 计划。它对实际读取的内容计算摘要，逐次记录尝试，复用前重新核对输入和输出。七种内置操作覆盖文件校验、CSV 列提取、筛选、拼接和整数统计。内置操作完全离线，只使用标准库。1.1 新增[显式启用可信本地 Python 脚本](#显式启用可信本地-python-脚本)的选项。
+在本地跑一批实验时，如果其中一步中断，可以保留已完成的结果，从出问题的步骤继续。这个单文件命令行工具按依赖关系串行执行 JSON 计划。它对实际读取的内容计算摘要，逐次记录尝试，复用前重新核对输入和输出。七种内置操作覆盖文件校验、CSV 列提取、筛选、拼接和整数统计。内置操作完全离线，只使用标准库。还可选择[显式启用可信本地 Python 脚本](#显式启用可信本地-python-脚本)。
 
 ## 用合成数据试跑
 
@@ -10,7 +10,7 @@
 
 ```sh
 python3 -I checkpoint_runner.py validate examples/trials.json
-python3 -I checkpoint_runner.py dry-run examples/trials.json
+python3 -I checkpoint_runner.py plan examples/trials.json
 python3 -I checkpoint_runner.py run examples/trials.json
 cat examples/.checkpoint-trials/stats.out
 python3 -I checkpoint_runner.py run examples/trials.json
@@ -36,6 +36,36 @@ python3 -I checkpoint_runner.py status examples/interruption.json
 python3 -I checkpoint_runner.py history examples/interruption.json
 python3 -I checkpoint_runner.py resume examples/interruption.json --confirm stats
 ```
+
+## 恢复前查看变更影响
+
+想知道哪些结果还有效，可以先执行 `plan`。在新的练习副本中运行一次 `examples/batch.json`，随后只改动 `examples/inputs/times.txt` 中的一个测量值，保留 `events.txt` 原样。
+
+```sh
+python3 -I checkpoint_runner.py plan examples/batch.json
+python3 -I checkpoint_runner.py plan examples/batch.json --json
+```
+
+```text
+2 reuse  3 run  0 recheck
+REUSE   seed  verified
+RUN     merge  input changed (times.txt)
+RUN     stats  upstream changed (merge)
+REUSE   hits  verified
+RUN     manifest  upstream changed (stats)
+Next command  run
+```
+
+- **REUSE 可复用**。最近一次尝试成功，当前指纹和实际输出通过了与执行器相同的校验。
+- **RUN 需要执行**。如果运行能到达这一步，就需要尝试。原因可以是从未运行、输入或配置变化、脚本或运行环境变化、前次失败、输出损坏等。即使文件大小和修改时间相同，也会检查内容。输入缺失时仍可能执行失败。
+- **RECHECK 待复核**。需要先观察上游的新结果。例如只有 `merge.out` 丢失时，先确认重建 `merge`，如果修复后的指纹与输出均相同，`stats` 依然能跳过。报告会对照下游实际使用过的那一版上游记录。因此，在下游尚未执行时撤回上游改动，也可能恢复缓存命中。
+
+`plan --json` 输出 `format` 为 1 的对象。`steps` 按执行顺序排列，分别给出当前状态 `state`、预计动作 `action`、结构化原因 `reasons`、直接依赖、最近尝试序号、轮内次数及配置的尝试上限。即使当前状态是 `blocked`，也可能已能确定必须执行。`counts` 统计各类动作。`requirements` 给出后续命令、需要逐项确认的步骤，以及每次必须审阅的全部 Python 程序。`attempt_slots` 是剩余记录条数，字节上限可能先达到。报告省略参数值、字面文本及绝对路径，仍显示步骤 ID、文件名、脚本摘要与变化的字段名。
+
+预检只读，不执行、导入或批准计划中的脚本。它会读取脚本及声明的输入，包括受阻步骤的本地输入，并使用目录锁。预检不会建立工作目录、修复文件或改写遗留的运行中标记。无效记录、不安全路径或非法计划返回 2，目录忙返回 3。返回 0 只代表检查完成。报告不会为后续调用预留结果、锁或权限。有改动请重新检查。前序失败、外部环境变化、资源限制或副作用仍可能让任务无法完成。
+
+1.0 和 1.1 的内置操作结果可继续复用。1.1 的 Python 步骤指纹包含旧执行器版本，首次用 1.2 预检时会看到 `runtime_changed` 和 `runner`。请重新审阅脚本与计划后再授权，仍须考虑下文所述的宿主机访问能力与至少一次执行的限制。
+
 
 ## 编写计划
 

@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · MIT · Python 3.9+ · macOS and Linux
 
-Finish a small batch after an interruption. This single-file CLI records each attempt, hashes the bytes it actually uses, and rechecks completed steps before skipping them. It runs a local JSON dependency graph one step at a time. The seven built-in operations cover checksums, CSV extraction, filtering, concatenation and integer summaries. The built-ins use only the standard library and run offline. Version 1.1 also supports [explicitly approved Python scripts](#opt-in-to-a-trusted-local-python-script).
+Finish a small batch after an interruption. This single-file CLI records each attempt, hashes the bytes it actually uses, and rechecks completed steps before skipping them. It runs a local JSON dependency graph one step at a time. The seven built-in operations cover checksums, CSV extraction, filtering, concatenation and integer summaries. The built-ins use only the standard library and run offline. You can opt in to [explicitly approved Python scripts](#opt-in-to-a-trusted-local-python-script).
 
 ## Try it with synthetic data
 
@@ -10,7 +10,7 @@ Run these commands from the project root. For your own jobs, copy `checkpoint_ru
 
 ```sh
 python3 -I checkpoint_runner.py validate examples/trials.json
-python3 -I checkpoint_runner.py dry-run examples/trials.json
+python3 -I checkpoint_runner.py plan examples/trials.json
 python3 -I checkpoint_runner.py run examples/trials.json
 cat examples/.checkpoint-trials/stats.out
 python3 -I checkpoint_runner.py run examples/trials.json
@@ -36,6 +36,36 @@ python3 -I checkpoint_runner.py status examples/interruption.json
 python3 -I checkpoint_runner.py history examples/interruption.json
 python3 -I checkpoint_runner.py resume examples/interruption.json --confirm stats
 ```
+
+## Explain what will change before resuming
+
+Use `plan` when you need to decide which results are still valid. In a fresh scratch copy, run `examples/batch.json` once, then change one measurement in `examples/inputs/times.txt`. Leave `events.txt` unchanged.
+
+```sh
+python3 -I checkpoint_runner.py plan examples/batch.json
+python3 -I checkpoint_runner.py plan examples/batch.json --json
+```
+
+```text
+2 reuse  3 run  0 recheck
+REUSE   seed  verified
+RUN     merge  input changed (times.txt)
+RUN     stats  upstream changed (merge)
+REUSE   hits  verified
+RUN     manifest  upstream changed (stats)
+Next command  run
+```
+
+- **REUSE** means the latest success, current fingerprint and output bytes passed the same checks used by the runner.
+- **RUN** means a step needs an attempt if reached. Reasons include a first run, changed source bytes or settings, a different script or runtime, an earlier failure and output damage. Inputs are hashed even when size and mtime stay the same. A missing input may still cause the attempt to fail.
+- **RECHECK** means an upstream result has to be observed first. For example, removing only `merge.out` requires confirmation to rebuild `merge`. If the repaired output and fingerprint match, `stats` can still be skipped. The comparison uses the producer revision each consumer actually saw, so reverting a change before a consumer runs can also restore a cache hit.
+
+`plan --json` returns a format-1 object. `steps` follows execution order. Each entry separates current `state` from projected `action` and gives structured `reasons`, direct dependencies, the last attempt number, retry index and the configured attempt budget. A `blocked` step can already be a definite `run`. `counts` summarizes actions. `requirements` names the command, the steps requiring explicit confirmation and every Python program requiring review. `attempt_slots` counts available history entries. Byte limits can bind earlier. Plan output omits argument values, literal text and absolute paths. Step IDs, filenames, script hashes and changed field names remain visible.
+
+The report never runs, imports or approves a plan's programs. It reads scripts and declared inputs, including local inputs of blocked steps, and uses the directory lock. It creates no work directory, repairs no files and leaves even an abandoned running marker untouched. An invalid journal, unsafe path or invalid plan fails with exit 2. A busy directory returns 3. Exit 0 describes a completed inspection. No result, lock or permission is reserved for the next invocation. Recheck the report after edits. A prior failure, changed environment, resource limit or external side effect can still prevent progress.
+
+Built-in results from 1.0 and 1.1 can be reused. A 1.1 Python step has the previous runner version in its fingerprint. Its first 1.2 plan therefore reports `runtime_changed` for `runner`. Review the script and plan again before authorizing a rerun. The host-access and at-least-once caveats below apply.
+
 
 ## Write a plan
 

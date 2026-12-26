@@ -1,14 +1,24 @@
-# Local verification · 1.1.0
+# Local verification · 1.2.0
 
-On 2026-12-26 UTC, CPython 3.9.6 on macOS arm64 passed 38 black-box tests. The tests invoke the public CLI with synthetic files. No third-party dependencies are required.
+On 2026-12-26 UTC, CPython 3.9.6 on macOS arm64 passed 48 black-box tests. The tests invoke the public CLI with synthetic files. No third-party dependencies are required.
 
 ```sh
 python3 -I -B -m unittest discover -s tests -v
 python3 -I tools/package.py
-(cd dist && shasum -a 256 -c checkpoint-runner-1.1.0.zip.sha256)
+(cd dist && shasum -a 256 -c checkpoint-runner-1.2.0.zip.sha256)
 ```
 
-Packaging uses an explicit list of 21 files, fixed metadata and uncompressed ZIP entries. History, outputs, temporary files, personal inputs and the build directory are excluded. The SHA-256 sidecar supports byte comparison when both files come from a trusted source.
+Packaging uses an explicit list of 22 files, fixed metadata and uncompressed ZIP entries. History, outputs, temporary files, personal inputs and the build directory are excluded. The SHA-256 sidecar supports byte comparison when both files come from a trusted source.
+
+## Read-only impact reports
+
+The ten tests in `tests/test_plan.py` launch `plan` and compare the decisions with actual CLI runs. They cover fresh jobs, changed leaf settings, same-size input changes with preserved timestamps, shared dependencies, restored files, retry budgets, invalid histories, lock contention, a real SIGKILL, script denial and unexposed argument values. The file checks compare bytes, inodes, modes and modification times on synthetic trees. A new plan creates no work directory.
+
+- Seed 7403 gives 14 steps and ten rounds of source changes. A separate reachability calculation agreed with all 140 decisions and subsequent execution.
+- An independent local acceptance driver used seed 271828 for four mixed graphs of 12 steps. Each graph went through eight rounds including output repair. The driver checked all 384 projected decisions and independently produced expected artifact bytes. The local driver and run logs are excluded from the source ZIP.
+- Both original Mac suites passed separately, 22 tests at `e499e66` and 38 at `f3283ba`. For each earlier version, 1.2 reused nine built-in results without changing either journal and resumed a three-attempt failure after the missing input arrived. For a 1.1 Python plan the report correctly flagged the runner revision and downstream impact. An unapproved run stopped before changing any files.
+- The report permits uncertainty. A restored producer can supply exactly the result its consumer used previously. The consumer is listed for rechecking until publication. A step is never executed as a prediction.
+
 
 ## Python step checks
 
@@ -23,7 +33,7 @@ All 22 original tests are unchanged. The 16 additional tests launch the real CLI
 | Failure and output | Exit 17 was retried once. Partial output and stderr were not published. Exactly 8 MiB succeeded and one extra byte failed without replacing the old result |
 | Process lifetime | A real child held a marker lock. Timeout, SIGINT, SIGTERM, runner SIGKILL and normal program exit all released it. Recovery after interruption required both the script approval and step confirmation |
 | Replay | The reviewed `scale.py` plan produced three values summing to 600. A repeat skipped three steps. Changes to code, arguments and inputs invalidated the dependent step |
-| Compatibility | A separate local replay used the original 1.0.0 CLI to create journals for `batch.json` and `trials.json`. Version 1.1.0 skipped all nine verified steps and left both journals byte-identical |
+| Compatibility | A separate local replay used the original 1.0.0 CLI to create journals for `batch.json` and `trials.json`. Version 1.2.0 skipped all nine verified steps and left both journals byte-identical |
 
 This evidence covers cooperative process groups on the test Mac. Detached descendants, killing the monitor itself, hostile scripts and abrupt machine power loss are outside the guarantees. The script protocol does not sandbox code or cap general host resource usage.
 
@@ -49,9 +59,10 @@ Expected `examples/.checkpoint-trials/stats.out` including a trailing LF
 
 | File | SHA-256 |
 | --- | --- |
-| `checkpoint_runner.py` | `32e967e406b7f916a2df9d0c3f7ec64d26a7cd6cee8d09723d510950f8c6f609` |
+| `checkpoint_runner.py` | `41ca34f71043d75fbb0fe23b9cdcc783ff46cb7b7af44fb4ec9098c48f4cbe1a` |
 | `tests/test_cli.py` | `70ce0af8d0754613cdf0df7f761c40d3f2e3587e62c7d1d372084f6e87b5f9fa` |
-| `tests/test_python.py` | `43a3e3b42f4268fbfd445ef2363ff2d41973a1b656651c772c5ec3f1e03dde05` |
+| `tests/test_plan.py` | `9ba3b01af22aa57930842134668b17038bf5ddea908c641df96a680b5d6ddca6` |
+| `tests/test_python.py` | `fc2a61a9b96f82122f7d32c964e16f96f423c986902df088cec32895de1dc819` |
 | `examples/scripts/scale.py` | `8d89a78e42f73ffb84fdd082c22c6c95d56fd614c515ee0835a503754229c68f` |
 | `examples/.checkpoint-python/stats.out` | `ab54305781e0c1516749f95cc4e7d7868d33dd46eab9ed03da10f2be3a2edce7` |
 | `examples/.checkpoint-trials/stats.out` | `ceade751f259a3bf712f8bcd35c85923482f328c6114e388770f3f7d77bfce84` |

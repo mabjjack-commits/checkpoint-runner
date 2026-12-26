@@ -6,6 +6,7 @@ import contextlib
 import csv
 import datetime
 import fcntl
+import functools
 import hashlib
 import io
 import json
@@ -20,7 +21,7 @@ import tempfile
 import time
 
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SCRIPT_LIMIT = 256 * 1024
 SCRIPT_NAME = r"[a-z][a-z0-9_-]{0,63}\.py"
 ENGINE = 2  # Bump when the meaning or bytes of an operation change.
@@ -220,6 +221,14 @@ def metadata(data):
     return {"bytes": len(data), "sha256": sha(data)}
 
 
+def read_external(root, source, remaining):
+    try:
+        directory(root / "inputs")
+        return read(root / "inputs" / source, remaining)
+    except FileNotFoundError:
+        return None
+
+
 def snapshot(root, work, step, ready, programs):
     """Hash the same immutable byte strings that the operation will receive."""
     parts, info = [], []
@@ -234,11 +243,7 @@ def snapshot(root, work, step, ready, programs):
             require(metadata(data) == ready[source[1:]]["output"],
                     f"dependency changed: {source}")
         else:
-            try:
-                directory(root / "inputs")
-                data = read(root / "inputs" / source, remaining)
-            except FileNotFoundError:
-                data = None
+            data = read_external(root, source, remaining)
         info.append({"source": source, "content": metadata(data) if data is not None else None})
         if data is not None:
             remaining -= len(data)
@@ -530,6 +535,20 @@ def validate_record(row, number, last):
                     for pair in deps.values()), "bad upstream")
 
 
+def validate_lineage(row, latest):
+    """Every attempt references the verified predecessors available at its start."""
+    evidence = row["evidence"]
+    for name, pair in evidence["upstream"].items():
+        prior = latest.get(name)
+        require(name != row["step"] and prior is not None and prior["state"] == "success"
+                and pair == [prior["fingerprint"], prior["output"]["sha256"]],
+                "inconsistent upstream history")
+    for item in evidence["inputs"]:
+        if item["source"].startswith("@"):
+            require(item["content"] == latest[item["source"][1:]]["output"],
+                    "inconsistent upstream content")
+
+
 class Journal:
     def __init__(self, work):
         self.work = work
@@ -550,6 +569,7 @@ class Journal:
                     and sha(encode(rows)) == doc["checksum"], "checksum or size mismatch")
             for i, row in enumerate(rows, 1):
                 validate_record(row, i, i == len(rows))
+                validate_lineage(row, self.latest)
                 self.latest[row["step"]] = row
             self.rows = rows
         except (Problem, ValueError, OSError, RecursionError) as exc:
@@ -589,7 +609,7 @@ def artifact(work, name):
     return work / (name + ".out")
 
 
-def review(step, journal, ready, programs):
+def review(step, journal, ready, programs, trace=None):
     name = step["id"]
     old = journal.latest.get(name)
     path = artifact(journal.work, name)
@@ -615,6 +635,8 @@ def review(step, journal, ready, programs):
     if any(dep not in ready for dep in dependencies(step)):
         return "blocked", None
     parts, evidence = snapshot(journal.work.parent, journal.work, step, ready, programs)
+    if trace is not None:
+        trace[name] = evidence
     if old and sha(encode(evidence)) == old["fingerprint"]:
         return "success", old
     if len(parts) < len(step["inputs"]):
@@ -622,11 +644,11 @@ def review(step, journal, ready, programs):
     return ("stale" if old else "pending"), None
 
 
-def inspect(steps, journal, programs):
+def inspect(steps, journal, programs, trace=None):
     rows = []
     ready = {}
     for name, step in steps.items():
-        state, cached = review(step, journal, ready, programs)
+        state, cached = review(step, journal, ready, programs, trace)
         if cached:
             ready[name] = cached
         last = journal.latest.get(name)
@@ -640,6 +662,179 @@ def inspect(steps, journal, programs):
             rows[-1]["sha256"] = sha(programs[script])
             rows[-1]["args"] = step["args"]
     return rows
+
+
+CONFIRM_STATES = {"interrupted", "missing", "modified"}
+
+
+def input_facts(step, root, trace):
+    """Reuse the bytes already hashed by review. Blocked steps lack a full snapshot."""
+    if trace is not None:
+        return {i["source"]: i["content"] for i in trace["inputs"]
+                if not i["source"].startswith("@")}
+    facts = {}
+    remaining = DATA_LIMIT
+    for name in step["inputs"]:
+        if name.startswith("@"):
+            continue
+        data = read_external(root, name, remaining)
+        facts[name] = metadata(data) if data is not None else None
+        if data is not None:
+            remaining -= len(data)
+    return facts
+
+
+def direct_changes(step, facts, python, prior):
+    """Compare observable local facts only. Never print old values or arguments."""
+    changes = []
+    absent = [key for key, value in facts.items() if value is None]
+    if absent:
+        changes.append({"code": "input_missing", "sources": absent})
+    if prior is None:
+        return changes
+    before = prior["config"]
+    fields = sorted(k for k in before.keys() | step.keys() if before.get(k) != step.get(k))
+    if fields:
+        changes.append({"code": "config_changed", "fields": fields})
+    if prior["engine"] != ENGINE:
+        changes.append({"code": "engine_changed"})
+    if python is not None and "python" in prior:
+        old = prior["python"]
+        if old["source"] != python["source"]:
+            changes.append({"code": "script_changed"})
+        keys = [k for k in ("runner", "protocol", "runtime") if old[k] != python[k]]
+        if keys:
+            changes.append({"code": "runtime_changed", "fields": keys})
+    previous = {i["source"]: i["content"] for i in prior["inputs"]}
+    for code, restored in (("input_changed", False), ("input_restored", True)):
+        sources = [key for key, value in facts.items()
+                   if value is not None and key in previous and previous[key] != value
+                   and (previous[key] is None) == restored]
+        if sources:
+            changes.append({"code": code, "sources": sources})
+    return changes
+
+
+def failure_cause(message):
+    """Return a bounded label, never free-form journal text."""
+    if message in ("timeout", "missing input", "SHA-256 mismatch",
+                   "input changed during stability check", "python stdout exceeds 8 MiB"):
+        return message
+    if matches(r"python worker exit -?[0-9]{1,3}", message):
+        return message
+    if "CSV" in message:
+        return "CSV error"
+    if message.startswith("summary "):
+        return "invalid integer input"
+    return "inspect history"
+
+
+def impact(steps, journal, programs):
+    trace = {}
+    rows = inspect(steps, journal, programs, trace)
+    ready = {r["step"] for r in rows if r["state"] == "success"}
+    facts = {k: input_facts(s, journal.work.parent, trace.get(k)) for k, s in steps.items()}
+    python = {k: python_evidence(programs[s["script"]]) for k, s in steps.items()
+              if s["op"] == "python"}
+    prior = {(r["step"], r["fingerprint"]): r["evidence"] for r in journal.rows
+             if r["state"] == "success"}
+
+    @functools.lru_cache(maxsize=None)
+    def differs(name, fingerprint, output_hash):
+        # Compare against the exact revision a consumer used, not necessarily
+        # the producer's latest attempt. A reverted edit can restore that revision.
+        if name in ready:
+            last = journal.latest[name]
+            return (last["fingerprint"], last["output"]["sha256"]) != (fingerprint, output_hash)
+        evidence = prior[name, fingerprint]
+        if direct_changes(steps[name], facts[name], python.get(name), evidence):
+            return True
+        return any(differs(dep, *pair) for dep, pair in evidence["upstream"].items())
+
+    records, confirms = [], []
+    counts = {"reuse": 0, "run": 0, "recheck": 0}
+    resume = False
+    for row in rows:
+        name, state = row["step"], row["state"]
+        step = steps[name]
+        last = journal.latest.get(name)
+        previous = last["evidence"] if last else None
+        last_state = last["state"] if last else None
+        if last_state == "running":
+            last_state = "interrupted"
+        if state in CONFIRM_STATES:
+            confirms.append(name)
+        if state == "failed":
+            resume = True
+        reasons = []
+        if last is None:
+            reasons.append({"code": "never_run"})
+        elif last_state == "failed":
+            reasons.append({"code": "failed", "cause": failure_cause(last["error"])})
+        if state in CONFIRM_STATES:
+            code = {"missing": "output_missing", "modified": "output_modified",
+                    "interrupted": "interrupted"}[state]
+            reasons.append({"code": code})
+        reasons.extend(direct_changes(step, facts[name], python.get(name), previous))
+        changed, pending = [], []
+        for dep in dependencies(step):
+            pair = previous["upstream"].get(dep) if previous else None
+            if pair and differs(dep, *pair):
+                changed.append(dep)
+            elif dep not in ready:
+                pending.append(dep)
+        if changed:
+            reasons.append({"code": "upstream_changed", "steps": changed})
+        if state == "success":
+            action = "reuse"
+            reasons = [{"code": "verified"}]
+        elif state == "blocked" and not reasons:
+            action = "recheck"
+        else:
+            action = "run"
+            if not reasons:
+                reasons.append({"code": "fingerprint_changed"})
+        if pending:
+            reasons.append({"code": "upstream_pending", "steps": pending})
+        counts[action] += 1
+        records.append({"step": name, "op": step["op"], "state": state, "action": action,
+                        "reasons": reasons, "dependencies": dependencies(step),
+                        "last": row["last"], "last_state": last_state,
+                        "last_try": last["try"] if last else None,
+                        "max_attempts": 1 + step["retries"]})
+    approvals = [{"script": name, "sha256": sha(data)} for name, data in programs.items()]
+    return {"format": 1, "counts": counts, "steps": records,
+            "attempt_slots": MAX_ATTEMPTS - len(journal.rows),
+            "requirements": {"command": "resume" if confirms or resume else "run",
+                             "confirm": confirms, "python_review": approvals}}
+
+
+def show_impact(report, as_json):
+    if as_json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return
+    print("  ".join(f"{n} {key}" for key, n in report["counts"].items()))
+    for row in report["steps"]:
+        descriptions = []
+        for reason in row["reasons"]:
+            message = reason["code"].replace("_", " ")
+            details = reason.get("sources") or reason.get("fields") or reason.get("steps")
+            if details:
+                message += " (" + ", ".join(details) + ")"
+            if reason["code"] == "failed":
+                message += (f" on try {row['last_try']} ({reason['cause']}), "
+                            f"up to {row['max_attempts']} on resume")
+            descriptions.append(message)
+        print(f"{row['action'].upper():7} {row['step']}  " + " / ".join(descriptions))
+    requirements = report["requirements"]
+    print("Next command  " + requirements["command"])
+    for name in requirements["confirm"]:
+        print(f"CONFIRM {name} after inspecting effects and output")
+    for item in requirements["python_review"]:
+        print(f"REVIEW  scripts/{item['script']} sha256={item['sha256']} (approval required)")
+    if report["attempt_slots"] < report["counts"]["run"]:
+        print("WARNING insufficient attempt slots, archive the complete work directory first")
+
 
 
 def timeout_handler(_signum, _frame):
@@ -703,7 +898,7 @@ def run(steps, journal, rows, args, programs, lock_fd):
     require(confirms <= steps.keys(), "unknown step to confirm")
     for item in rows:
         name, state = item["step"], item["state"]
-        if state in ("interrupted", "missing", "modified"):
+        if state in CONFIRM_STATES:
             require(name in confirms, f"{name}: {state}. Inspect and resume with --confirm {name}")
         if state == "failed":
             require(args.action == "resume", f"{name}: failed. Review history and use resume")
@@ -714,7 +909,7 @@ def run(steps, journal, rows, args, programs, lock_fd):
             print(f"SKIP  {name} verified", flush=True)
             ready[name] = cached
             continue
-        if state in ("interrupted", "missing", "modified"):
+        if state in CONFIRM_STATES:
             require(name in confirms, f"{name}: {state}. Inspect and resume with --confirm {name}")
         result = execute(step, journal, ready, programs, lock_fd)
         if not result:
@@ -761,6 +956,7 @@ def main():
     for action, help_text in [
         ("validate", "check syntax, limits and dependencies"),
         ("dry-run", "preview a run without writing"),
+        ("plan", "explain reuse, reruns and recovery requirements without executing"),
         ("status", "verify current inputs, outputs and checkpoints"),
         ("history", "show attempts in order"),
         ("run", "start or update a job, stopping at the first failure"),
@@ -768,7 +964,7 @@ def main():
     ]:
         cmd = commands.add_parser(action, help=help_text, allow_abbrev=False)
         cmd.add_argument("plan", type=Path, help="trusted local plan.json (review all scripts and arguments)")
-        if action in ("status", "dry-run", "history"):
+        if action in ("status", "dry-run", "history", "plan"):
             cmd.add_argument("--json", action="store_true", help="print detailed JSON")
         if action in ("run", "resume"):
             cmd.add_argument("--allow-python", action="append", default=[], metavar="NAME.py=SHA256",
@@ -791,6 +987,9 @@ def main():
             return 0
         programs = load_scripts(steps, path.parent, getattr(args, "allow_python", None))
         journal = Journal(work)
+        if args.action == "plan":
+            show_impact(impact(steps, journal, programs), args.json)
+            return 0
         rows = inspect(steps, journal, programs)
         if args.action in ("status", "dry-run"):
             display(rows, args.action, args.json)
