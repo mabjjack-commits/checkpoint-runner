@@ -226,6 +226,26 @@ sys.exit(17)
         self.assertEqual([r["state"] for r in self.history()],
                          ["success", "failed", "failed", "success", "success"])
 
+    def test_inherited_ignored_sigchld_does_not_hide_worker_failure(self):
+        self.run_allowed()
+        previous = self.out.read_bytes()
+        self.script.write_text("print('partial', flush=True)\nraise SystemExit(17)\n")
+        # A launcher can arrange automatic child reaping across exec. Change
+        # the disposition only in the launcher, never in the test process.
+        launcher = ("import os, signal, sys\n"
+                    "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+                    "os.execv(sys.executable, sys.argv[1:])\n")
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", launcher, *self.command("run", self.grant())],
+            cwd=self.root, env=FAKE_ENV, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("python worker exit 17", proc.stdout)
+        self.assertEqual(self.out.read_bytes(), previous)
+        self.assertEqual([(r["step"], r["state"]) for r in self.history()],
+                         [("seed", "success"), ("transform", "success"),
+                          ("report", "success"), ("transform", "failed")])
+        self.run_allowed(code=2)
+
     def test_stdout_overflow_does_not_replace_previous_output(self):
         self.run_allowed()
         self.script.write_text("""import sys

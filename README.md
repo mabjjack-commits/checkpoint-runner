@@ -64,7 +64,9 @@ Next command  run
 
 The report never runs, imports or approves a plan's programs. It reads scripts and declared inputs, including local inputs of blocked steps, and uses the directory lock. It creates no work directory, repairs no files and leaves even an abandoned running marker untouched. An invalid journal, unsafe path or invalid plan fails with exit 2. A busy directory returns 3. Exit 0 describes a completed inspection. No result, lock or permission is reserved for the next invocation. Recheck the report after edits. A prior failure, changed environment, resource limit or external side effect can still prevent progress.
 
-Built-in results from 1.0 and 1.1 can be reused. A 1.1 Python step has the previous runner version in its fingerprint. Its first 1.2 plan therefore reports `runtime_changed` for `runner`. Review the script and plan again before authorizing a rerun. The host-access and at-least-once caveats below apply.
+**Upgrading to 1.2.1.** A launcher that ignored `SIGCHLD` could cause earlier versions to record a failed Python worker’s partial output as successful and reuse it downstream. The CLI now restores normal child exit reporting. Existing histories remain readable. Verified built-in steps independent of Python can still be reused. Earlier Python steps show `runtime_changed` for `runner` and must run again if reached. Before authorizing them, inspect prior outputs and any external effects. Old files can remain on disk even after a failed update.
+
+**Caller exit status.** If the calling process itself ignores `SIGCHLD`, it may still report exit 0 for a failed CLI. Restore the default disposition in the caller before launching the CLI and waiting for it.
 
 
 ## Write a plan
