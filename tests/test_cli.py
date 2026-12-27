@@ -131,6 +131,40 @@ class Runner(unittest.TestCase):
         self.assertEqual(stamp, self.out.stat().st_mtime_ns)
         self.assertEqual(self.history()[0]["output"]["sha256"], digest(self.out.read_bytes()))
 
+    def test_done_path_uses_stdout_encoding_without_changing_results(self):
+        text = "数据 €\n"
+        for encoding in ("ascii", "cp1252", "utf-8"):
+            with self.subTest(encoding=encoding):
+                folder = Path("实验 €") / encoding
+                (self.root / folder).mkdir(parents=True)
+                job = folder / "job.json"
+                self.plan(write(text=text), source("copy", "@a", "concat"))
+                self.path.rename(self.root / job)
+                # Ordinary startup is essential: -I ignores PYTHONIOENCODING.
+                cmd = [sys.executable, str(ROOT / "checkpoint_runner.py")]
+                env = {"LC_ALL": "C", "PYTHONUTF8": "1", "PYTHONIOENCODING": encoding,
+                       "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+
+                def invoke(action, *options):
+                    proc = subprocess.run(cmd + [action, str(job), *options], cwd=self.root,
+                                          env=env, capture_output=True, timeout=12)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stderr, b"")
+                    return proc.stdout
+
+                output = invoke("run")
+                artifact = folder / ".checkpoint-job" / "copy.out"
+                self.assertEqual(output.count(b"DONE "), 2)
+                self.assertIn(str(artifact).encode(encoding, "backslashreplace"), output)
+                self.assertEqual((self.root / artifact).read_bytes(), text.encode())
+                rows = json.loads(invoke("status", "--json"))
+                self.assertEqual([r["state"] for r in rows], ["success", "success"])
+                self.assertEqual(rows[-1]["path"], str(artifact))
+                history = self.root / artifact.parent / "history.json"
+                before = history.read_bytes()
+                self.assertEqual(invoke("run").count(b"SKIP "), 2)
+                self.assertEqual(history.read_bytes(), before)
+
     def test_filter_summary_concat(self):
         self.sample.write_bytes(b"2\n-1\r\n 10\n\n")
         self.plan(source(op="filter", contains="1"), write("b", "3\n"),
