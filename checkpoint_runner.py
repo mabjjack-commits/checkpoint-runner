@@ -609,6 +609,18 @@ def artifact(work, name):
     return work / (name + ".out")
 
 
+def display_path(path):
+    """Escape only unprintable path characters in the human progress line."""
+    text = str(path)
+    encoding = getattr(sys.stdout, "encoding", None)
+    if encoding:
+        try:
+            text.encode(encoding, getattr(sys.stdout, "errors", None) or "strict")
+        except UnicodeEncodeError:
+            return text.encode(encoding, "backslashreplace").decode(encoding)
+    return text
+
+
 def review(step, journal, ready, programs, trace=None):
     name = step["id"]
     old = journal.latest.get(name)
@@ -889,7 +901,7 @@ def execute(step, journal, ready, programs, lock_fd):
             raise
         else:
             journal.finish(row, "success", output)
-            print(f"DONE  {name} {output['sha256'][:12]} {artifact(work, name)}", flush=True)
+            print(f"DONE  {name} {output['sha256'][:12]} {display_path(artifact(work, name))}", flush=True)
             return row
 
 
