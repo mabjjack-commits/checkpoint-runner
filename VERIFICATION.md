@@ -1,16 +1,22 @@
-# Local verification · 1.2.0
+# Local verification · 1.2.1
 
-On 2026-12-26 UTC, CPython 3.9.6 on macOS arm64 passed 48 black-box tests. The tests invoke the public CLI with synthetic files. No third-party dependencies are required.
+On 2026-12-27 UTC, CPython 3.12.16 on Linux passed 49 CLI tests. The new regression starts the CLI through a launcher that ignores `SIGCHLD`. A script prints partial output and exits 17. The runner exits 1, records a failed attempt, retains the last good output and stops before the consumer. The same test on 1.2.0 reproduced an incorrect success.
+
+To reproduce with the standard library and verify the source archive, run these commands from a fresh checkout.
 
 ```sh
 python3 -I -B -m unittest discover -s tests -v
 python3 -I tools/package.py
-(cd dist && shasum -a 256 -c checkpoint-runner-1.2.0.zip.sha256)
+(cd dist && shasum -a 256 -c checkpoint-runner-1.2.1.zip.sha256)
 ```
 
 Packaging uses an explicit list of 22 files, fixed metadata and uncompressed ZIP entries. History, outputs, temporary files, personal inputs and the build directory are excluded. The SHA-256 sidecar supports byte comparison when both files come from a trusted source.
 
-## Read-only impact reports
+## Earlier evidence · 1.2.0
+
+On 2026-12-26 UTC, CPython 3.9.6 on macOS arm64 passed 48 black-box tests. The following results and file hashes describe that earlier version.
+
+### Read-only impact reports
 
 The ten tests in `tests/test_plan.py` launch `plan` and compare the decisions with actual CLI runs. They cover fresh jobs, changed leaf settings, same-size input changes with preserved timestamps, shared dependencies, restored files, retry budgets, invalid histories, lock contention, a real SIGKILL, script denial and unexposed argument values. The file checks compare bytes, inodes, modes and modification times on synthetic trees. A new plan creates no work directory.
 
@@ -20,7 +26,7 @@ The ten tests in `tests/test_plan.py` launch `plan` and compare the decisions wi
 - The report permits uncertainty. A restored producer can supply exactly the result its consumer used previously. The consumer is listed for rechecking until publication. A step is never executed as a prediction.
 
 
-## Python step checks
+### Python step checks
 
 All 22 original tests are unchanged. The 16 additional tests launch the real CLI using only self-authored synthetic Python programs in fresh temporary directories.
 
@@ -38,7 +44,7 @@ All 22 original tests are unchanged. The 16 additional tests launch the real CLI
 This evidence covers cooperative process groups on the test Mac. Detached descendants, killing the monitor itself, hostile scripts and abrupt machine power loss are outside the guarantees. The script protocol does not sandbox code or cap general host resource usage.
 
 
-## Built-in results
+### Built-in results
 
 | Scenario | Result |
 | --- | --- |

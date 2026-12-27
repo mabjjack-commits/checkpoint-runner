@@ -21,7 +21,7 @@ import tempfile
 import time
 
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 SCRIPT_LIMIT = 256 * 1024
 SCRIPT_NAME = r"[a-z][a-z0-9_-]{0,63}\.py"
 ENGINE = 2  # Bump when the meaning or bytes of an operation change.
@@ -998,6 +998,9 @@ def main():
 
 
 if __name__ == "__main__":
+    # An inherited SIG_IGN can auto-reap the monitor. Popen.wait() then
+    # treats the missing exit status as zero, even for partial failed output.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     signal.signal(signal.SIGTERM, cancel)
     try:
         sys.exit(main())
